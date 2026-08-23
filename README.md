@@ -1,14 +1,12 @@
 # JsonTableTransformerService
 
-A .NET 8 Worker Service that consumes JSON messages from RabbitMQ, validates and flattens nested JSON, and persists the resulting rows into PostgreSQL tables.
+A .NET 8 Worker Service that consumes JSON messages from RabbitMQ, flattens dynamic JSON structures, and persists the resulting data into dynamically created PostgreSQL tables.
 
 ## Overview
 
-`JsonTableTransformerService` is designed for asynchronous JSON-to-table processing. Messages are placed on a durable RabbitMQ queue and processed by a background worker. Each valid JSON payload is flattened into a tabular structure and stored in PostgreSQL using Dapper and Npgsql.
+`JsonTableTransformerService` is intended for integration scenarios where incoming process data has a dynamic JSON schema and needs to be transformed into a relational, table-oriented structure without creating a fixed C# model for every payload.
 
-The current implementation also provides a dead-letter queue for invalid JSON and messages that cannot be persisted successfully. Database persistence uses a transaction and Polly retries failed database operations up to three times with exponential backoff.
-
-## Architecture
+The processing pipeline is:
 
 ```text
 Producer
@@ -22,10 +20,10 @@ JsonProcessingWorker
    |
    v
 JsonProcessor
-   |\
-   | +--> JSON validation
-   | +--> JSON flattening
-   | +--> Polly retry policy
+   |
+   +--> Validate JSON
+   +--> Flatten JSON
+   +--> Retry persistence
    |
    v
 DatabaseService
@@ -33,40 +31,112 @@ DatabaseService
    v
 PostgreSQL
 
-Failures
+Processing failures
    |
    v
 json_dead_letter_queue
 ```
 
-The worker is registered as a hosted service, while the database, queue, and JSON processor services are registered as singletons. The application is a standard .NET Worker Service targeting .NET 8. fileciteturn6file0 fileciteturn5file0
+## Features
 
-## Main Components
+- .NET 8 Worker Service architecture.
+- Asynchronous message processing with RabbitMQ.
+- Recursive flattening of nested JSON objects.
+- Indexed flattening of JSON arrays.
+- Dynamic PostgreSQL table creation.
+- Dapper + Npgsql database access.
+- Transactional database writes.
+- Polly retry policy with exponential backoff.
+- Dead-letter handling for invalid JSON and persistence failures.
+- Docker Compose setup for PostgreSQL and RabbitMQ.
 
-### `JsonProcessingWorker`
+## Technology Stack
 
-The background worker continuously consumes messages from RabbitMQ. For each message it attempts to read `ProcessName` from the JSON payload, then delegates processing to `IJsonProcessor`. Successful processing results in an acknowledgement; failures are rejected without requeueing. fileciteturn14file0
+| Technology | Purpose |
+|---|---|
+| .NET 8 | Worker Service runtime |
+| C# | Application language |
+| RabbitMQ 3.12 | Message broker |
+| PostgreSQL 15 | Relational storage |
+| Dapper | Data access |
+| Npgsql | PostgreSQL driver |
+| Newtonsoft.Json | JSON parsing |
+| Polly | Retry and resilience |
+| Serilog | Logging |
+| Docker Compose | Local infrastructure |
 
-### `JsonProcessor`
+## Project Structure
 
-`JsonProcessor` coordinates validation, transformation, retry, and persistence:
+```text
+JsonTableTransformerService/
+├── Helpers/
+│   └── JsonFlattener.cs
+├── Services/
+│   ├── DatabaseService.cs
+│   ├── IDatabaseService.cs
+│   ├── IJsonProcessor.cs
+│   ├── JsonProcessor.cs
+│   └── QueueService.cs
+├── Properties/
+│   └── launchSettings.json
+├── Program.cs
+├── Worker.cs
+├── JsonTableTransformerService.csproj
+├── JsonTableTransformerService.sln
+├── appsettings.json
+├── appsettings.Development.json
+└── docker-compose.yml
+```
 
-1. Validate the incoming JSON.
-2. Send invalid JSON to the dead-letter queue.
-3. Flatten nested objects and arrays with `JsonFlattener`.
-4. Persist the flattened rows through `DatabaseService`.
-5. Retry database failures three times using exponential backoff.
-6. Send failed messages to the dead-letter queue when persistence cannot complete. fileciteturn8file0
+## Processing Flow
 
-### `JsonFlattener`
+### 1. Publish JSON
 
-The flattener converts nested JSON into dictionaries suitable for relational storage.
+A producer publishes a JSON message to:
+
+```text
+json_processing_queue
+```
+
+Example:
+
+```json
+{
+  "ProcessName": "OrderProcess",
+  "Customer": {
+    "Id": 1001,
+    "Name": "John Doe"
+  },
+  "Order": {
+    "Number": "ORD-10001",
+    "Items": [
+      {
+        "Code": "A100",
+        "Quantity": 2
+      },
+      {
+        "Code": "B200",
+        "Quantity": 1
+      }
+    ]
+  }
+}
+```
+
+### 2. Consume the message
+
+`JsonProcessingWorker` consumes messages from RabbitMQ and extracts `ProcessName` from the payload. It then delegates processing to `IJsonProcessor`.
+
+### 3. Validate and flatten JSON
+
+`JsonProcessor` first validates the JSON. Invalid payloads are moved to the dead-letter queue.
+
+`JsonFlattener` converts nested objects and arrays into flat key/value pairs.
 
 For example:
 
 ```json
 {
-  "ProcessName": "Order",
   "Customer": {
     "Name": "John",
     "Address": {
@@ -80,98 +150,131 @@ For example:
 }
 ```
 
-is represented approximately as:
+becomes approximately:
 
 ```text
-ProcessName       = Order
-Customer_Name     = John
-Customer_Address_City = Buffalo
-Items_0_Code      = A01
-Items_0_Quantity  = 2
-Items_1_Code      = B02
-Items_1_Quantity  = 1
+Customer_Name             = John
+Customer_Address_City     = Buffalo
+Items_0_Code              = A01
+Items_0_Quantity          = 2
+Items_1_Code              = B02
+Items_1_Quantity          = 1
 ```
 
-Nested object properties are joined with `_`. Array elements are indexed with `_0`, `_1`, and so on. Primitive array values are stored using the indexed key. fileciteturn10file0
+Nested properties are joined with `_`, while array elements receive an index such as `_0`, `_1`, etc.
 
-### `DatabaseService`
+### 4. Persist to PostgreSQL
 
-`DatabaseService` uses Npgsql and Dapper to write the flattened data to PostgreSQL. If the target table does not exist, it is created with an `Id` identity column and text columns based on the first flattened row. Rows are inserted inside a PostgreSQL transaction and the transaction is rolled back if an error occurs. fileciteturn9file0
+`DatabaseService` creates the target table if it does not already exist. The table name is derived from `ProcessName`, and columns are generated from the flattened JSON keys.
 
-### `QueueService`
+The current implementation creates dynamic columns as `TEXT` and adds an auto-generated `Id` column.
 
-`QueueService` manages RabbitMQ connectivity and defines two durable queues:
+Conceptually, a generated table looks like:
 
-- `json_processing_queue` — main processing queue.
-- `json_dead_letter_queue` — failed or invalid messages.
+```sql
+CREATE TABLE IF NOT EXISTS "OrderProcess" (
+    "Id" SERIAL PRIMARY KEY,
+    "ProcessName" TEXT,
+    "Customer_Id" TEXT,
+    "Customer_Name" TEXT,
+    "Order_Number" TEXT,
+    "Order_Items_0_Code" TEXT,
+    "Order_Items_0_Quantity" TEXT
+);
+```
 
-Published JSON messages use UTF-8 encoding and `application/json` content type. Consumer acknowledgements are manual. fileciteturn11file0
+Rows are inserted using Dapper parameters inside a PostgreSQL transaction.
 
-## Technology Stack
+### 5. Retry failed persistence
 
-- **.NET 8** Worker Service
-- **C#**
-- **RabbitMQ** 3.12
-- **PostgreSQL** 15
-- **Npgsql**
-- **Dapper**
-- **Newtonsoft.Json**
-- **Polly**
-- **Serilog Console/File sinks**
+Database operations are protected by Polly with three retry attempts and exponential delays.
 
-The project file targets `net8.0` and includes Dapper, Npgsql, Newtonsoft.Json, Polly, RabbitMQ.Client, and Serilog packages. fileciteturn5file0
+If persistence still fails after the retries, the original JSON is sent to the dead-letter queue.
 
-## Project Structure
+## RabbitMQ Queues
 
-```text
-JsonTableTransformerService/
-├── Helpers/
-│   └── JsonFlattener.cs
-├── Services/
-│   ├── JsonProcessor.cs
-│   ├── DatabaseService.cs
-│   └── QueueService.cs
-├── Program.cs
-├── Worker.cs
-├── JsonTableTransformerService.csproj
-├── JsonTableTransformerService.sln
-├── appsettings.json
-├── appsettings.Development.json
-└── docker-compose.yml
+The service uses two durable queues:
+
+| Queue | Purpose |
+|---|---|
+| `json_processing_queue` | Main JSON processing queue |
+| `json_dead_letter_queue` | Invalid or failed messages |
+
+Messages are manually acknowledged after successful processing. Failed messages are rejected without requeueing.
+
+Dead-letter messages contain the original JSON, failure reason, and UTC timestamp.
+
+Example:
+
+```json
+{
+  "Json": "<original JSON>",
+  "Reason": "Database save failed",
+  "Timestamp": "2026-08-23T18:00:00Z"
+}
 ```
 
 ## Requirements
 
 - .NET 8 SDK
-- Docker Desktop or Docker Engine with Docker Compose
-- PostgreSQL 15 (or the supplied Docker Compose configuration)
-- RabbitMQ 3.12 (or the supplied Docker Compose configuration)
+- Docker Desktop or Docker Engine
+- Docker Compose
 
-## Running Dependencies with Docker Compose
+PostgreSQL and RabbitMQ can be started using the included Compose configuration.
 
-The repository includes a Docker Compose configuration for PostgreSQL and RabbitMQ. PostgreSQL is exposed on port `5432`; RabbitMQ exposes AMQP on `5672` and its management UI on `15672`. Persistent Docker volumes are configured for both services. fileciteturn15file0
+## Run Infrastructure
 
-Start the infrastructure with:
+Start PostgreSQL and RabbitMQ:
 
 ```bash
 docker compose up -d
 ```
 
-Check the containers with:
+Check the containers:
 
 ```bash
 docker compose ps
 ```
 
-Stop them with:
+Stop the infrastructure:
 
 ```bash
 docker compose down
 ```
 
+The Compose setup provides:
+
+| Service | Port | Purpose |
+|---|---:|---|
+| PostgreSQL | `5432` | Database |
+| RabbitMQ AMQP | `5672` | Message broker connection |
+| RabbitMQ Management | `15672` | RabbitMQ web management UI |
+
+## Run the Worker
+
+Restore packages:
+
+```bash
+dotnet restore
+```
+
+Build:
+
+```bash
+dotnet build
+```
+
+Run:
+
+```bash
+dotnet run
+```
+
+The worker starts consuming messages from RabbitMQ when the application starts.
+
 ## Configuration
 
-The current `appsettings.json` defines a PostgreSQL connection string and RabbitMQ settings. fileciteturn16file0
+The project includes `appsettings.json` with PostgreSQL and RabbitMQ configuration sections.
 
 Example:
 
@@ -189,120 +292,102 @@ Example:
 }
 ```
 
-> **Security:** Do not commit real passwords, connection strings, or production credentials to source control. Prefer environment variables, .NET User Secrets for development, or a managed secret store in production.
+> **Important:** The current `Program.cs` contains connection settings directly in code. For production, move credentials and infrastructure settings to environment-specific configuration or a secret manager.
 
-## Build and Run
+## Architecture
 
-Restore dependencies and build the project:
+The application separates the main responsibilities into several components:
 
-```bash
-dotnet restore
-dotnet build
-```
+### `JsonProcessingWorker`
 
-Run the worker:
+Long-running hosted worker responsible for consuming messages from RabbitMQ and passing them to the JSON processing layer.
 
-```bash
-dotnet run
-```
+### `QueueService`
 
-The application starts the hosted worker and begins consuming messages from RabbitMQ. The worker logs when it starts and when messages are received. fileciteturn14file0
+Responsible for RabbitMQ connectivity, publishing, consuming, acknowledgements, negative acknowledgements, and dead-letter messages.
 
-## Publishing a Message
+### `JsonProcessor`
 
-A producer should publish a UTF-8 JSON message to RabbitMQ using the routing key:
+Coordinates JSON validation, flattening, database persistence, retries, and failure handling.
 
-```text
-json_processing_queue
-```
+### `JsonFlattener`
 
-A typical payload can contain a `ProcessName` property:
+Recursively converts nested JSON objects and arrays into flat dictionaries suitable for relational storage.
 
-```json
-{
-  "ProcessName": "CustomerImport",
-  "Customer": {
-    "Id": 1001,
-    "Name": "John Doe"
-  },
-  "Orders": [
-    {
-      "Id": 5001,
-      "Amount": 125.50
-    },
-    {
-      "Id": 5002,
-      "Amount": 80.00
-    }
-  ]
-}
-```
+### `DatabaseService`
 
-`ProcessName` is used as the target table name by the processing flow. The database service creates the table when necessary and inserts the flattened records. fileciteturn8file0 fileciteturn9file0
+Creates dynamic PostgreSQL tables and inserts flattened rows using Dapper and Npgsql.
 
-## Processing and Failure Handling
+### Interfaces
 
-### Invalid JSON
+The project defines abstractions including:
 
-If a message cannot be parsed as JSON, it is not processed and is sent to the dead-letter queue with the reason `Invalid JSON`. fileciteturn8file0
+- `IJsonProcessor`
+- `IQueueService`
+- `IDatabaseService`
 
-### Database failure
+These provide separation between processing, messaging, and persistence concerns.
 
-Database persistence is protected by a Polly retry policy with three retries and exponential delays. If all retries fail, the original JSON is sent to the dead-letter queue. fileciteturn8file0
+## Database Behavior
 
-### Dead-letter payload
+The current implementation intentionally favors schema flexibility over strict relational typing.
 
-Dead-letter messages contain:
+Current behavior:
 
-```json
-{
-  "Json": "<original JSON>",
-  "Reason": "<failure reason>",
-  "Timestamp": "<UTC timestamp>"
-}
-```
+- Dynamic tables are created on demand.
+- Dynamic JSON fields are stored as `TEXT`.
+- Each table receives an `Id` primary key.
+- Table names are derived from the process name.
+- Column names are derived from flattened JSON keys.
+- Inserts are executed inside a transaction.
+- The first flattened row determines the columns when a table is first created.
 
-The dead-letter queue is durable and is intended to preserve failed messages for later inspection or recovery. fileciteturn11file0
+### Schema Evolution
 
-## Database Model
+If a later message contains new properties that do not exist in an already-created table, the current implementation does not automatically add those columns.
 
-For each processed table, the service currently creates a structure similar to:
+For production workloads with changing JSON schemas, consider implementing explicit schema evolution or using PostgreSQL `JSONB` for portions of the payload that require flexible structure.
 
-```sql
-CREATE TABLE IF NOT EXISTS "ProcessName" (
-    "Id" SERIAL PRIMARY KEY,
-    "Column1" TEXT,
-    "Column2" TEXT,
-    "Column3" TEXT
-);
-```
+## Error Handling
 
-All dynamically generated JSON columns are currently stored as `TEXT`. The first flattened row determines the columns used when the table is initially created. fileciteturn9file0
+The main failure scenarios are:
 
-## Important Implementation Notes
+1. **Invalid JSON** → message is moved to the dead-letter queue.
+2. **Database failure** → Polly retries the operation.
+3. **Persistent database failure** → message is moved to the dead-letter queue.
+4. **Unexpected processing exception** → message is moved to the dead-letter queue.
+5. **Consumer processing failure** → RabbitMQ message is negatively acknowledged without requeueing.
 
-- The current `Program.cs` contains hard-coded PostgreSQL and RabbitMQ connection settings. These should be moved to configuration before production deployment. fileciteturn6file0
-- `appsettings.json` currently specifies RabbitMQ port `15672`, while `QueueService` connects to RabbitMQ using AMQP port `5672`. The application should use `5672` for the queue connection; `15672` is the management UI port. fileciteturn16file0 fileciteturn11file0
-- Dynamic table and column names require careful validation. The current database service removes double quotes and semicolons from the table name and quotes identifiers, but production implementations should use a stronger identifier-validation strategy.
-- The current schema-generation approach uses the first row's keys. If later messages contain new fields for an existing table, schema evolution is not automatically handled.
-- The current implementation stores values as text. A future version could infer PostgreSQL types or use a configurable schema.
-- Add automated tests for JSON flattening, invalid payloads, schema changes, retry behavior, and dead-letter processing before production use.
+## Security Notes
 
-## Recommended Production Improvements
+Do not use the development credentials included in the Docker Compose configuration for production.
 
-1. Move all credentials and connection strings to secure configuration.
-2. Add structured configuration binding with `IOptions<T>`.
-3. Add unit and integration tests.
-4. Add idempotency or message deduplication where required.
-5. Add RabbitMQ prefetch/concurrency controls for higher throughput.
-6. Add PostgreSQL bulk insertion for large payloads.
-7. Add schema migration/versioning when JSON structures change.
-8. Improve table/column identifier validation.
-9. Add health checks and operational metrics.
-10. Add graceful RabbitMQ reconnect handling.
-11. Add Dockerfile support for running the Worker Service itself in containers.
-12. Separate infrastructure configuration from application code.
+Recommended production practices:
+
+- Use environment variables or secret management for credentials.
+- Do not commit production passwords to Git.
+- Use a dedicated RabbitMQ user instead of `guest`.
+- Restrict PostgreSQL and RabbitMQ ports using network/firewall rules.
+- Validate dynamic table and column identifiers strictly.
+- Use TLS where required by the deployment environment.
+
+## Production Recommendations
+
+Before using the service in a production environment, consider adding:
+
+- Automated unit tests for `JsonFlattener`.
+- Integration tests for RabbitMQ and PostgreSQL.
+- Message idempotency/deduplication.
+- RabbitMQ prefetch and controlled concurrency.
+- PostgreSQL bulk insertion for large payloads.
+- Dynamic schema migration support.
+- Health checks for PostgreSQL and RabbitMQ.
+- Metrics for processing latency, throughput, failures, and dead-letter volume.
+- Structured logging and correlation IDs.
+- Graceful RabbitMQ reconnect handling.
+- Containerization of the worker itself with a Dockerfile.
+- Centralized configuration using `IOptions<T>`.
 
 ## License
 
-No license file is currently documented in this README. Add an appropriate `LICENSE` file if this repository is intended for public reuse.
+No `LICENSE` file is currently included in the repository. Add an appropriate open-source license if this project is intended for public distribution or reuse.
