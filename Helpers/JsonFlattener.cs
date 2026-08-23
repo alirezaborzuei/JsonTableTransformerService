@@ -4,6 +4,7 @@ namespace JsonTableTransformerService.Helpers
 {
     public static class JsonFlattener
     {
+
         public static List<Dictionary<string, object>> FlattenJson(string json)
         {
             var result = new List<Dictionary<string, object>>();
